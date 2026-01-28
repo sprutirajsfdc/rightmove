@@ -1,0 +1,6 @@
+(Custom label)
+RIGHTMOVE_ENDPOINT =https://adfapi.adftest.rightmove.com/v1/property/sendpropertydetails  
+RIGHTMOVE_CONTENT_TYPE=application/json
+Rightmove_Certificate=Rightmove_UK_Cert
+
+-----------------------------------------------

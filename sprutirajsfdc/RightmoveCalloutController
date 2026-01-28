@@ -1,0 +1,103 @@
+public with sharing class RightmoveCalloutController {
+
+    @AuraEnabled
+    public static Response_PortalListingLWC publishRightmove(Id listingId) {
+
+        Response_PortalListingLWC res = new Response_PortalListingLWC();
+        res.isSuccess = false;
+        res.errorMsg = 'Rightmove publish failed';
+
+        try {
+            // 1️⃣ Build payload (reuse your existing service)
+            String payload = RightmoveService.buildJSONPayloadForSingleListing(listingId);
+
+            if (String.isBlank(payload)) {
+                throw new AuraHandledException('Rightmove payload is empty');
+            }
+
+            // 2️⃣ Prepare callout
+            HttpRequest req = new HttpRequest();
+            req.setEndpoint(System.Label.RIGHTMOVE_ENDPOINT);
+            req.setMethod('POST');
+            req.setHeader('Content-Type', System.Label.RIGHTMOVE_CONTENT_TYPE);
+            req.setClientCertificateName(System.Label.Rightmove_Certificate);
+            req.setTimeout(120000);
+            req.setBody(payload);
+
+            Http http = new Http();
+            HttpResponse resp = http.send(req);
+
+            // 3️⃣ Log integration
+            Integration_Log__c log = ZooplaHelper.createIntegrationLogs(
+                'POST',
+                payload,
+                resp.getBody(),
+                'Outbound',
+                'RightmoveCalloutController.publishRightmove',
+                resp.getStatusCode() == 200 || resp.getStatusCode() == 201 ? 'Success' : 'Error',
+                String.valueOf(resp.getStatusCode()),
+                listingId
+            );
+            insert log;
+
+            // 4️⃣ Handle success
+            if (resp.getStatusCode() == 200 || resp.getStatusCode() == 201) {
+
+                String rightmoveUrl;
+
+                try {
+                    Map<String, Object> result =
+                        (Map<String, Object>) JSON.deserializeUntyped(resp.getBody());
+
+                    if (result.containsKey('property')) {
+                        Map<String, Object> prop =
+                            (Map<String, Object>) result.get('property');
+
+                        if (prop.containsKey('rightmove_url')) {
+                            rightmoveUrl = (String) prop.get('rightmove_url');
+                        }
+                    }
+                } catch (Exception ignore) {}
+
+                update new Listing__c(
+                    Id = listingId,
+                    Publish_On_Rightmove_UK__c = true,
+                    RightMove_URL__c = rightmoveUrl
+                );
+
+                res.isSuccess = true;
+                res.errorMsg = null;
+            }
+
+        } catch (Exception e) {
+            res.errorMsg = e.getMessage();
+        }
+
+        return res;
+    }
+
+    // --------------------------------------------------
+
+    @AuraEnabled
+    public static Response_PortalListingLWC unpublishRightmove(Id listingId) {
+
+        Response_PortalListingLWC res = new Response_PortalListingLWC();
+        res.isSuccess = false;
+        res.errorMsg = 'Rightmove unpublish failed';
+
+        try {
+            update new Listing__c(
+                Id = listingId,
+                Publish_On_Rightmove_UK__c = false,
+                RightMove_URL__c = null
+            );
+
+            res.isSuccess = true;
+
+        } catch (Exception e) {
+            res.errorMsg = e.getMessage();
+        }
+
+        return res;
+    }
+}

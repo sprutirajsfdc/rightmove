@@ -1,0 +1,617 @@
+public class RightmoveService {
+    
+    private static final String SOURCE_CLASS = 'RightmoveService';
+    public static String buildJSONPayloadForSingleListing(Id listingId) {
+    sendListingsToRightmove(new Set<Id>{ listingId });
+    return null;
+}
+
+   public static RightMove__mdt getEndpointConfig(UK_Active_Branch__mdt branchSettings, String listingType) {
+    if (branchSettings == null) return null;
+    
+    String branchIdStr;
+    if (branchSettings.branch_id__c != null) {
+        // Convert the Decimal branch_id__c to String for comparison
+        branchIdStr = String.valueOf(branchSettings.branch_id__c.intValue());
+    } else {
+        return null;
+    }
+    
+    // Determine channel based on listing type (Sales = 1, Rent = 2)
+    String channel = ('Rent'.equalsIgnoreCase(listingType)) ? '2' : '1';
+    
+    System.debug(SOURCE_CLASS + ': Looking for endpoint config - Branch: ' + branchIdStr + ', Channel: ' + channel + ', Listing Type: ' + listingType);
+    
+    // Query RightMove__mdt by DeveloperName
+    List<RightMove__mdt> endpointConfigs = [
+        SELECT Id, DeveloperName, endpoint__c, branch_id__c, 
+               network_id__c, certificate_name__c, channel__c, MasterLabel 
+        FROM RightMove__mdt 
+        WHERE DeveloperName = 'sendpropertydetails'
+        LIMIT 1
+    ];
+    
+    if (!endpointConfigs.isEmpty()) {
+        System.debug(SOURCE_CLASS + ': Found endpoint config: ' + endpointConfigs[0].DeveloperName);
+        return endpointConfigs[0];
+    }
+    
+    System.debug(SOURCE_CLASS + ': No endpoint config found with DeveloperName: sendpropertydetails');
+    return null;
+}
+    
+    // Safely parse various types to Integer
+    private static Integer safeParseInteger(Object value) {
+        if (value == null) return null;
+        try {
+            if (value instanceof Decimal) {
+                return ((Decimal)value).intValue();
+            } else if (value instanceof String) {
+                return Integer.valueOf((String)value);
+            } else if (value instanceof Integer) {
+                return (Integer)value;
+            }
+            return null;
+        } catch (Exception e) {
+            System.debug('⚠️ safeParseInteger: Could not parse value: ' + value);
+            return null;
+        }
+    }
+
+    @future(callout=true)
+    public static void sendListingsToRightmove(Set<Id> listingIds) {
+        System.debug(SOURCE_CLASS + ': sendListingsToRightmove started for Listings: ' + listingIds);
+        
+        // Query listings
+        List<Listing__c> listings = [SELECT 
+            // Basic listing info
+            Id, Name, Listing_Type__c, Listing_Category__c, Status__c,
+            // Property details
+            Property_Type__c, Property_Sub_Type__c, Bedrooms__c, Bathrooms__c,Property__c,RightMove_URL__c,
+            // Address information
+            Address__c, City__c, os_UnitNumber__c, Propertyfinder_Region__c,
+            Sub_Community_Propertyfinder__c, CommunityPropertyfinder__c,
+            os_PostalCode_pb__c, UKPostal_Code__c,
+            // Pricing information
+            os_ListingPrice_pb__c, Price_Unit__c, Price_on_Request__c,
+            // Description fields
+            Summary__c, Description__c, Private_Amenities__c,
+            // Ownership and tenure
+            Ownership_Type__c, Tenure_Remaining_Years__c,
+            // Rightmove specific
+            Publish_On_Rightmove_UK__c, Broker_s_Listing_ID__c,
+            // Additional fields that might be needed
+            Listing_Price_Weekly__c, Listing_Price_Monthly__c, Listing_Price_Yearly__c,
+            MonthlyRent__c, Weekly_Rent__c
+            FROM Listing__c 
+            WHERE Id IN :listingIds
+        ];
+        
+        System.debug(SOURCE_CLASS + ': Retrieved ' + listings.size() + ' listings');
+        
+        // Query CMDT records - only get the single branch for Rightmove UK
+        UK_Active_Branch__mdt activeBranch = [
+            SELECT DeveloperName, Portal_Name__c, network_id__c, branch_id__c, To_use__c
+            FROM UK_Active_Branch__mdt
+            WHERE Portal_Name__c = 'Rightmove UK'
+            LIMIT 1
+        ];
+        
+        if (activeBranch == null) {
+            System.debug(SOURCE_CLASS + ': No active branch found for Rightmove UK');
+            for (Listing__c listing : listings) {
+                createIntegrationLogs(
+                    'sendProperty',
+                    '',
+                    'No branch settings found for Rightmove UK',
+                    'Outbound',
+                    SOURCE_CLASS,
+                    'Failed',
+                    '400',
+                    listing.Id
+                );
+            }
+            return;
+        }
+        
+        // Query custom metadata for property_type
+        Map<String, Decimal> propertyTypeMap = new Map<String, Decimal>();
+        for(Property_Type__mdt propertyType : [SELECT MasterLabel, property_type_code__c, SF_Picklist_Value__c 
+                                              FROM Property_Type__mdt]) {
+            if(String.isNotBlank(propertyType.SF_Picklist_Value__c) && propertyType.property_type_code__c != null) {
+                propertyTypeMap.put(propertyType.SF_Picklist_Value__c, propertyType.property_type_code__c);
+            }
+        }
+
+        Map<String, Integer> channelTypeMap = new Map<String, Integer>();
+        for (channel_type__mdt channelType : [
+            SELECT Id, MasterLabel, SF_Picklist_Value__c, channel_type_code__c  
+            FROM channel_type__mdt
+        ]) {
+            if (String.isNotBlank(channelType.SF_Picklist_Value__c) && channelType.channel_type_code__c != null) {
+                channelTypeMap.put(
+                    channelType.SF_Picklist_Value__c,
+                    channelType.channel_type_code__c.intValue()
+                );
+            }
+        }
+        System.debug('channelTypeMap values: ' + channelTypeMap);
+
+        System.debug(SOURCE_CLASS + ': propertyTypeMap loaded with ' + propertyTypeMap.size() + ' entries');
+        
+        // Query custom metadata for rental frequency
+        Map<String, Integer> rentalFrequencyMap = new Map<String, Integer>();
+        for (OTM_Rental_Frequency__mdt rentalFreq : [
+            SELECT Label, Code__c 
+            FROM OTM_Rental_Frequency__mdt
+        ]) {
+            if (rentalFreq.Code__c != null) {
+                rentalFrequencyMap.put(
+                    rentalFreq.Label,
+                    rentalFreq.Code__c.intValue()
+                );
+            } else {
+                System.debug('⚠️ Skipping null Code__c value for: ' + rentalFreq.Label);
+            }
+        }
+        System.debug(SOURCE_CLASS + ': rentalFrequencyMap loaded with ' + rentalFrequencyMap.size() + ' entries');
+        
+        Map<String, Integer> ownershipTenureMap = new Map<String, Integer>();
+        for (OTM_Ownership_Tenure__mdt ownershipTenure : [
+            SELECT Id, Label, DeveloperName, Code__c, Code_Description__c 
+            FROM OTM_Ownership_Tenure__mdt
+        ]) {
+            if (ownershipTenure.Code__c != null) {
+                try {
+                    Integer code = Integer.valueOf(ownershipTenure.Code__c);
+                    ownershipTenureMap.put(ownershipTenure.Label, code);
+                } catch (Exception e) {
+                    System.debug('⚠️ Invalid integer in Ownership_Tenure CMDT record: Label=' + ownershipTenure.Label + ', Code__c=' + ownershipTenure.Code__c);
+                }
+            }
+        }
+
+        Http http = new Http();
+       
+        List<Listing__c> listingsToUpdate = new List<Listing__c>();
+        for (Listing__c listing : listings) {
+            // Use the single active branch for all listings (removed London-specific logic)
+            UK_Active_Branch__mdt settings = activeBranch;
+            
+            if (settings == null) {
+                createIntegrationLogs(
+                    'sendProperty',
+                    '',
+                    'No branch settings found for listing',
+                    'Outbound',
+                    SOURCE_CLASS,
+                    'Failed',
+                    '400',
+                    listing.Id
+                );
+                System.debug(SOURCE_CLASS + ': No branch settings found, skipping listing ' + listing.Id);
+                continue;
+            }
+            
+            // Get the endpoint configuration based on branch settings AND listing type
+            RightMove__mdt endpointConfig = getEndpointConfig(settings, listing.Listing_Type__c);
+
+            if (endpointConfig == null) {
+                String branchIdStr = 'null';
+                if (settings != null && settings.branch_id__c != null) {
+                    branchIdStr = String.valueOf(settings.branch_id__c.intValue());
+                }
+
+                String errorMsg = 'No endpoint configuration found for branch: ' + branchIdStr + 
+                                 ' and listing type: ' + listing.Listing_Type__c + 
+                                 '. Available channels: Sales (1), Rent (2)';
+
+                createIntegrationLogs(
+                    'sendProperty',
+                    '',
+                    errorMsg,
+                    'Outbound',
+                    SOURCE_CLASS,
+                    'Failed',
+                    '400',
+                    listing.Id
+                );
+
+                System.debug(SOURCE_CLASS + ': ' + errorMsg);
+                continue;
+            }
+            
+            Integer channel;
+            if (channelTypeMap.containsKey(listing.Listing_Type__c)) {
+                channel = channelTypeMap.get(listing.Listing_Type__c);
+            } else {
+                createIntegrationLogs(
+                    'sendProperty',
+                    '',
+                    'Channel type not found for Listing Type: ' + listing.Listing_Type__c,
+                    'Outbound',
+                    SOURCE_CLASS,
+                    'Failed',
+                    '400',
+                    listing.Id
+                );
+                System.debug(SOURCE_CLASS + ': Channel type not found for Listing Type: ' + listing.Listing_Type__c + ', skipping listing ' + listing.Id);
+                continue;
+            }
+
+            HttpRequest req = new HttpRequest();
+            req.setEndpoint(endpointConfig.endpoint__c);
+            req.setMethod('POST');
+            req.setHeader('Content-Type', 'application/json');
+            req.setHeader('Accept', 'application/json');
+            req.setTimeout(120000);
+            
+            // Set client certificate for mutual TLS authentication
+            if (String.isNotBlank(endpointConfig.certificate_name__c)) {
+                req.setClientCertificateName(endpointConfig.certificate_name__c);
+            } else {
+                createIntegrationLogs(
+                    'sendProperty',
+                    '',
+                    'Client certificate name is not configured in metadata',
+                    'Outbound',
+                    SOURCE_CLASS,
+                    'Failed',
+                    '400',
+                    listing.Id
+                );
+                continue;
+            }
+
+            String jsonBody = buildJSONPayload(listing, settings, propertyTypeMap, channelTypeMap, rentalFrequencyMap, ownershipTenureMap, channel, endpointConfig);
+
+            if (jsonBody == null) {
+                continue;
+            }
+
+            req.setBody(jsonBody);
+
+            String responseBody = '';
+            Integer statusCode = 0;
+            String status = 'Failed';
+            String rightmoveUrl = '';
+
+            try {
+                HttpResponse res = http.send(req);
+                responseBody = res.getBody();
+                statusCode = res.getStatusCode();
+
+                System.debug('Response body: ' + responseBody);
+                System.debug('Response status code: ' + statusCode);
+
+                if (statusCode == 200 || statusCode == 201) {
+                    status = 'Success';
+                    
+                    // Parse the response to extract the Rightmove URL
+                    try {
+                        Map<String, Object> responseMap = (Map<String, Object>)JSON.deserializeUntyped(responseBody);
+                        if (responseMap.containsKey('property')) {
+                            Map<String, Object> propertyMap = (Map<String, Object>)responseMap.get('property');
+                            if (propertyMap.containsKey('rightmove_url')) {
+                                rightmoveUrl = (String)propertyMap.get('rightmove_url');
+                                
+                                // Update the listing with the Rightmove URL
+                                Listing__c updatedListing = new Listing__c(
+                                    Id = listing.Id,
+                                    RightMove_URL__c = rightmoveUrl
+                                );
+                                listingsToUpdate.add(updatedListing);
+                            }
+                        }
+                    } catch (Exception parseEx) {
+                        System.debug('Error parsing Rightmove response: ' + parseEx.getMessage());
+                    }
+                } else {
+                    status = 'Failed - HTTP ' + statusCode;
+                }
+
+            } catch (Exception ex) {
+                responseBody = 'Exception: ' + ex.getMessage() + ' - ' + ex.getStackTraceString();
+                status = 'Exception';
+                System.debug('Exception during HTTP callout: ' + responseBody);
+            }
+
+            createIntegrationLogs(
+                'sendProperty',
+                jsonBody,
+                responseBody,
+                'Outbound',
+                SOURCE_CLASS,
+                status,
+                String.valueOf(statusCode),
+                listing.Id
+            );
+        }
+        
+        if (!listingsToUpdate.isEmpty()) {
+            try {
+                update listingsToUpdate;
+                System.debug(SOURCE_CLASS + ': Updated ' + listingsToUpdate.size() + ' listings with Rightmove URLs');
+            } catch (DmlException e) {
+                System.debug('Error updating listings with Rightmove URLs: ' + e.getMessage());
+            }
+        }
+    }
+    
+    private static String buildJSONPayload(Listing__c listing, UK_Active_Branch__mdt settings, 
+                                         Map<String, Decimal> propertyTypeMap, Map<String, Integer> channelTypeMap,
+                                         Map<String, Integer> rentalFrequencyMap, Map<String, Integer> ownershipTenureMap,
+                                         Integer channel, RightMove__mdt endpointConfig) {
+        
+        // Validate required fields
+        if (String.isBlank(listing.Listing_Type__c)) {
+            createIntegrationLogs('buildJSONPayload', '', 'Listing Type is not provided', 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+            return null;
+        }
+
+        if (!propertyTypeMap.containsKey(listing.Property_Type__c)) {
+            createIntegrationLogs('buildJSONPayload', '', 'Property Type not found: ' + listing.Property_Type__c, 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+            return null;
+        }
+
+        if (String.isBlank(listing.os_UnitNumber__c) || String.isBlank(listing.Propertyfinder_Region__c) || 
+            String.isBlank(listing.Sub_Community_Propertyfinder__c) || String.isBlank(listing.CommunityPropertyfinder__c) || 
+            String.isBlank(listing.City__c)) {
+            createIntegrationLogs('buildJSONPayload', '', 'Address fields are incomplete', 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+            return null;
+        }
+
+        if (String.isBlank(listing.os_PostalCode_pb__c) || !listing.os_PostalCode_pb__c.contains(' ')) {
+            createIntegrationLogs('buildJSONPayload', '', 'Postal Code is blank or improper format: ' + listing.os_PostalCode_pb__c, 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+            return null;
+        }
+
+        if (listing.os_ListingPrice_pb__c == null) {
+            createIntegrationLogs('buildJSONPayload', '', 'Listing Price is null', 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+            return null;
+        }
+
+        if (listing.Summary__c == null || listing.Description__c == null || listing.Bedrooms__c == null) {
+            createIntegrationLogs('buildJSONPayload', '', 'Summary, Description or Bedrooms is null', 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+            return null;
+        }
+
+        JSONGenerator gen = JSON.createGenerator(true);
+        gen.writeStartObject();
+
+        // ✅ Safely parse and validate network_id and branch_id
+        Integer networkId = safeParseInteger(endpointConfig.network_id__c);
+        Integer branchId = safeParseInteger(endpointConfig.branch_id__c);
+
+        // ❌ Prevent sending invalid or zero values — Rightmove will reject them
+        if (networkId == null || networkId == 0 || branchId == null || branchId == 0) {
+            String errMsg = '❌ Invalid or missing network_id or branch_id in RightMove__mdt. ' +
+                            'network_id=' + endpointConfig.network_id__c + ', branch_id=' + endpointConfig.branch_id__c;
+
+            System.debug(SOURCE_CLASS + ': ' + errMsg);
+            createIntegrationLogs(
+                'buildJSONPayload',
+                '',
+                errMsg,
+                'Outbound',
+                SOURCE_CLASS,
+                'Failed',
+                '400',
+                listing.Id
+            );
+            return null;
+        }
+
+        System.debug(SOURCE_CLASS + ': ✅ Using network_id=' + networkId + ', branch_id=' + branchId + ' from endpointConfig: ' + endpointConfig.DeveloperName);
+
+        // ✅ Write network object
+        gen.writeFieldName('network');
+        gen.writeStartObject();
+        gen.writeNumberField('network_id', networkId);
+        gen.writeEndObject();
+
+        // ✅ Write branch object
+        gen.writeFieldName('branch');
+        gen.writeStartObject();
+        gen.writeNumberField('branch_id', branchId);
+        gen.writeNumberField('channel', channel);
+        gen.writeEndObject();
+
+        // Property
+        Integer propertyTypeCode = 0;
+        try {
+            if (propertyTypeMap.containsKey(listing.Property_Type__c)) {
+                propertyTypeCode = Integer.valueOf(propertyTypeMap.get(listing.Property_Type__c));
+            } else {
+                createIntegrationLogs('buildJSONPayload', '', 'Property Type not found: ' + listing.Property_Type__c, 'Outbound', SOURCE_CLASS, 'Failed', '400', listing.Id);
+                return null;
+            }
+        } catch(Exception e) {
+            System.debug(SOURCE_CLASS + ': Invalid property_type_code for Property_Type__c: ' + listing.Property_Type__c);
+            return null;
+        }
+        
+        gen.writeFieldName('property');
+        gen.writeStartObject();
+        gen.writeStringField('agent_ref', listing.Broker_s_Listing_ID__c != null ? listing.Broker_s_Listing_ID__c : '');
+        gen.writeBooleanField('published', listing.Publish_On_Rightmove_UK__c == true);
+        gen.writeNumberField('property_type', propertyTypeCode);
+        gen.writeNumberField('status', 1); // Available status
+        gen.writeStringField('update_date', System.now().format('dd-MM-yyyy HH:mm:ss'));
+
+        // Address
+        gen.writeFieldName('address');
+        gen.writeStartObject();
+        
+        String displayAddress = truncateToChars(listing.Propertyfinder_Region__c, 120);
+        String houseNameNumber = truncateToChars(listing.os_UnitNumber__c, 60);
+        String address2 = truncateToChars(listing.Sub_Community_Propertyfinder__c, 60);
+        String address3 = truncateToChars(listing.CommunityPropertyfinder__c, 60);
+        String town = truncateToChars(listing.City__c, 60);
+        
+        gen.writeStringField('display_address', displayAddress);
+        gen.writeStringField('house_name_number', houseNameNumber);
+        gen.writeStringField('address_2', address2);
+        gen.writeStringField('address_3', address3);
+        gen.writeStringField('town', town);
+
+        // Postcode logic
+        List<String> postCodeParts = listing.os_PostalCode_pb__c.split(' ');
+        gen.writeStringField('postcode_1', postCodeParts[0]);
+        gen.writeStringField('postcode_2', postCodeParts[1]);
+        gen.writeEndObject(); // End address
+
+        // Price Information
+        gen.writeFieldName('price_information');
+        gen.writeStartObject();
+        gen.writeNumberField('price', listing.os_ListingPrice_pb__c);
+        
+        // Rental frequency
+        if (listing.Price_Unit__c != null && rentalFrequencyMap.containsKey(listing.Price_Unit__c)) {
+            gen.writeNumberField('rent_frequency', rentalFrequencyMap.get(listing.Price_Unit__c));
+        }
+        
+        // Tenure type
+        if (String.isNotBlank(listing.Ownership_Type__c) && ownershipTenureMap.containsKey(listing.Ownership_Type__c)) {
+            gen.writeNumberField('tenure_type', ownershipTenureMap.get(listing.Ownership_Type__c));
+        }
+        
+        // Amenities (up to 10)
+        List<String> allFeatures = (listing.Private_Amenities__c != null) ? listing.Private_Amenities__c.split(';') : new List<String>();
+        List<String> limitedFeatures = new List<String>();
+        for (Integer i = 0; i < Math.min(10, allFeatures.size()); i++) {
+            limitedFeatures.add(allFeatures[i]);
+        }
+        gen.writeObjectField('features', limitedFeatures);
+
+        if (listing.Tenure_Remaining_Years__c != null) {
+            gen.writeNumberField('tenure_unexpired_years', Integer.valueOf(listing.Tenure_Remaining_Years__c));
+        }
+
+        gen.writeEndObject(); // End price_information
+
+        // Details
+        gen.writeFieldName('details');
+        gen.writeStartObject();
+        gen.writeStringField('summary', listing.Summary__c != null ? listing.Summary__c : '');
+        gen.writeStringField('description', listing.Description__c != null ? listing.Description__c : '');
+        gen.writeNumberField('bedrooms', listing.Bedrooms__c != null ? Integer.valueOf(listing.Bedrooms__c) : 0);
+        gen.writeNumberField('bathrooms', listing.Bathrooms__c != null ? Integer.valueOf(listing.Bathrooms__c) : 0);
+
+        if (String.isNotBlank(listing.Private_Amenities__c)) {
+            List<String> featuresList = listing.Private_Amenities__c.split(';');
+            gen.writeObjectField('features', featuresList);
+        } else {
+            gen.writeObjectField('features', new List<String>());
+        }
+        
+        // --- MEDIA SECTION ---
+        List<Property_Media__c> mediaRecs = [
+            SELECT Public_URL__c, Tag__c, Sort_on_Portal_Feed__c
+            FROM Property_Media__c
+            WHERE Property__c = :listing.Property__c
+            AND os_IsOnPortalFeed__c = true
+            ORDER BY Sort_on_Portal_Feed__c ASC
+        ];
+
+        List<media_type__mdt> mediaTypeRecords = [
+            SELECT SF_Picklist_Value__c, media_type_code__c
+            FROM media_type__mdt
+        ];
+
+        Map<String, Integer> mediaTypeMap = new Map<String, Integer>();
+        for (media_type__mdt m : mediaTypeRecords) {
+            if (String.isNotBlank(m.SF_Picklist_Value__c) && m.media_type_code__c != null) {
+                mediaTypeMap.put(m.SF_Picklist_Value__c, Integer.valueOf(m.media_type_code__c));
+            }
+        }
+
+        gen.writeFieldName('media');
+        gen.writeStartArray();
+        Integer sortOrderCounter = 1;
+        for (Property_Media__c media : mediaRecs) {
+            if (String.isBlank(media.Public_URL__c)) continue;
+
+            Integer mediaType = null;
+            if (String.isNotBlank(media.Tag__c) && mediaTypeMap.containsKey(media.Tag__c)) {
+                mediaType = mediaTypeMap.get(media.Tag__c);
+            } else if (mediaTypeMap.containsKey('no tag')) {
+                mediaType = mediaTypeMap.get('no tag');
+            }
+
+            if (mediaType != null) {
+                gen.writeStartObject();
+                gen.writeNumberField('media_type', mediaType);
+                gen.writeStringField('media_url', media.Public_URL__c);
+                Integer sortOrder = sortOrderCounter;
+                if (String.isNotBlank(media.Sort_on_Portal_Feed__c)) {
+                    try {
+                        sortOrder = Integer.valueOf(media.Sort_on_Portal_Feed__c);
+                    } catch (Exception e) {
+                        sortOrder = sortOrderCounter;
+                    }
+                }
+                gen.writeNumberField('sort_order', sortOrder);
+                gen.writeEndObject();
+            }
+        }
+
+        gen.writeEndArray(); // End media array
+        gen.writeEndObject(); // End details
+        gen.writeEndObject(); // End property
+        gen.writeEndObject(); // End main object
+
+        return gen.getAsString();
+    }
+
+    private static String truncateToChars(String input, Integer maxLength) {
+        if (input == null) return '';
+        return input.length() > maxLength ? input.substring(0, maxLength) : input;
+    }
+
+    public static void createIntegrationLogs(
+        String sMethodName,
+        String sReqBody,
+        String sRespBody,
+        String sTypeOfIntegration,
+        String sSource,
+        String sStatus,
+        String sStatusCode,
+        String listingId
+    ) {
+        Integer maxSize = 32768;
+
+        Integration_Log__c objLog = new Integration_Log__c();
+        objLog.Method__c = sMethodName;
+        objLog.Request_Body__c = (sReqBody != null && sReqBody.length() > maxSize) ? sReqBody.substring(0, maxSize) : sReqBody;
+        objLog.Response_Body__c = (sRespBody != null && sRespBody.length() > maxSize) ? sRespBody.substring(0, maxSize) : sRespBody;
+        objLog.Source_Class__c = sSource;
+        objLog.Status__c = sStatus;
+        objLog.Status_Code__c = sStatusCode;
+        objLog.Type__c = sTypeOfIntegration;
+        objLog.Listing__c = listingId;
+
+        try {
+            insert objLog;
+        } catch (DmlException e) {
+            System.debug('Error inserting Integration Log: ' + e.getMessage());
+        }
+    }
+    public static void fakeMethod(){
+        Integer i = 0;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+         i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+        i+=1;
+    }
+}

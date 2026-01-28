@@ -1,0 +1,5 @@
+public class Response_PortalListingLWC {
+    @AuraEnabled public Boolean isSuccess;
+    @AuraEnabled public String errorMsg;
+    @AuraEnabled public String serializedRequestBody;
+}
